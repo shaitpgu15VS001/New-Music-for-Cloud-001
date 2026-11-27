@@ -53,8 +53,15 @@ fi
 OUTPUT_DIR="$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && { command -v cygpath >/dev/null 2>&1 && cygpath -m "$PWD" || pwd; })"
 LOG_FILE="$OUTPUT_DIR/download.log"
 
+# מעקב CSV (tracking-lib.sh): הקובץ בתוך תיקיית ההורדה — נכלל ב-Artifact.
+# מזהה הפריט: בענן זה matrix.name של ה-workflow (מזהה+מצב), מקומית — הקישור.
+TRACK_FILE="${TRACK_FILE:-$OUTPUT_DIR/tracking.csv}"
+TRACK_ITEM="${TRACK_ITEM:-$URL}"
+
 # טוען פונקציות עזר (cobalt, אימות, דיווח איכות, ffmpeg)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tracking-lib.sh
+source "$SCRIPT_DIR/tracking-lib.sh" 2>/dev/null || track() { :; }  # מעקב CSV; חסר הקובץ → ריק
 # shellcheck source=download-lib.sh
 source "$SCRIPT_DIR/download-lib.sh"
 
@@ -76,7 +83,9 @@ try_android_web() {
   # mutagen — נחוץ ל--embed-thumbnail ב-m4a; pip install yt-dlp לא מתקין אותה
   # (היא רק באופציה הנוספת default — אומת ב-PyPI, 2026-11-02). לmp3 לא צריך
   # אותה — yt-dlp מטמיע את התמונה דרך ffmpeg שגם ככה מותקן (ensure_ffmpeg).
-  python3 -m pip install --quiet --upgrade --disable-pip-version-check "yt-dlp" mutagen >>"$LOG_FILE" 2>&1 \
+  # retries/timeout — התקנה מ-PyPI עלולה להיכשל זמנית ברשת; חוזרים עד 5 פעמים
+  python3 -m pip install --quiet --upgrade --disable-pip-version-check \
+    --retries 5 --timeout 60 "yt-dlp" mutagen >>"$LOG_FILE" 2>&1 \
     || { log "התקנת yt-dlp נכשלה"; return 1; }
 
   # השם מכיל את הכותרת בלבד — מזהה הסרטון עבר משם הקובץ אל תוך תגית
@@ -165,6 +174,8 @@ try_android_web() {
             --extractor-args "youtube:player_client=$client" \
             --sleep-requests 2 \
             --retries 5 \
+            --fragment-retries 5 \
+            --socket-timeout 20 \
             --force-ipv4 \
             "${proxy_args[@]}" \
             "$@" \

@@ -24,8 +24,18 @@ on:
         description: "צורת קאבר לאודיו עבור הקישור הנוסף: full / square"
         required: false
         default: "full"
+      upload_mode:
+        description: "העלאה לענן: chain = שרשרת נפילה (ברירת מחדל), all = לכולם"
+        required: false
+        default: "chain"
   schedule:
     - cron: "0 3 * * *"   # כל יום ב-03:00 UTC (05:00 שעון ישראל)
+
+# מניעת חפיפה: ריצה ידנית + schedule (או שתי ריצות ידניות) לא ירוצו בו-זמנית.
+# חפיפה עלולה לגרום לשתי דחיפות של history.csv ולהתנגשות. ריצה חדשה ממתינה.
+concurrency:
+  group: youtube-download
+  cancel-in-progress: false
 
 jobs:
   queue:
@@ -120,6 +130,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      # --- cache של כלי WARP — יציבות: אין תלות ב-curl ל-GitHub בכל ריצה -------
+      # המפתח כולל את הגרסאות; שינוי גרסה דורש עדכון המפתח.
+      - name: שחזור כלי WARP מה-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            warp/wgcf
+            warp/wireproxy
+          key: warp-tools-wgcf2.3.1-wireproxy1.1.3
+          # מאפשר שחזור גם אם המפתח המדויק השתנה (למשל עדכון גרסה קטן)
+          restore-keys: warp-tools-
+
       # --- הקמת proxy חינמי של Cloudflare WARP --------------------------------
       - name: הקמת Cloudflare WARP כ-proxy מקומי
         run: |
@@ -127,16 +149,25 @@ jobs:
           mkdir -p warp
           cd warp
 
-          echo "::group::הורדת wgcf ויצירת חשבון WARP"
-          curl -fsSL -o wgcf https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64
-          chmod +x wgcf
+          echo "::group::הכנת wgcf (מה-cache או הורדה)"
+          if [ -f ./wgcf ]; then
+            chmod +x ./wgcf
+          else
+            curl -fsSL -o wgcf https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64
+            chmod +x wgcf
+          fi
           ./wgcf register --accept-tos
           ./wgcf generate
           echo "::endgroup::"
 
-          echo "::group::הורדת wireproxy"
-          curl -fsSL -o wireproxy.tgz https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz
-          tar -xzf wireproxy.tgz
+          echo "::group::הכנת wireproxy (מה-cache או הורדה)"
+          if [ -f ./wireproxy ]; then
+            chmod +x ./wireproxy
+          else
+            curl -fsSL -o wireproxy.tgz https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz
+            tar -xzf wireproxy.tgz
+            chmod +x ./wireproxy
+          fi
           echo "::endgroup::"
 
           printf '\n[http]\nBindAddress = 127.0.0.1:1080\n' >> wgcf-profile.conf
@@ -160,21 +191,34 @@ jobs:
             return 1
           }
 
-          start_proxy
-          if ! wait_proxy; then
-            echo "::warning::ה-proxy לא עלה בניסיון הראשון — מפעיל מחדש"
-            start_proxy
-            if ! wait_proxy; then
-              echo "::error::ה-proxy לא עלה תוך 60 שניות (שניים ניסיונות)"
-              {
-                echo '### wireproxy.log'
-                echo '```'
-                cat wireproxy.log
-                echo '```'
-              } >> "$GITHUB_STEP_SUMMARY"
-              cat wireproxy.log >&2
-              exit 1
+          # נסיון 1: הפעלה רגילה של הפרופיל הקיים. נסיונים 2 ו-3: סיבוב זהות
+          # WARP חדשה (wgcf register מחדש) — מטפל במקרה שהנקודה/הזהות עצמה
+          # בעייתית, ולא רק עיתוי עלייה (הכשל בריצה #34).
+          proxy_up=0
+          for attempt in 1 2 3; do
+            if [ "$attempt" -eq 1 ]; then
+              start_proxy
+            else
+              echo "::warning::ה-proxy לא עלה בניסיון $((attempt - 1)) — מסובב זהות WARP ומנסה שוב"
+              # כבר נמצאים בתוך warp — מעבירים "." כדי שלא ייווצר נתיב warp/warp כפול
+              bash "$GITHUB_WORKSPACE/scripts/warp-rotate.sh" . || continue
             fi
+            if wait_proxy; then
+              proxy_up=1
+              break
+            fi
+          done
+
+          if [ "$proxy_up" -ne 1 ]; then
+            echo "::error::ה-proxy לא עלה תוך 3 ניסיונות (כולל סיבוב זהות)"
+            {
+              echo '### wireproxy.log'
+              echo '```'
+              cat wireproxy.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat wireproxy.log >&2
+            exit 1
           fi
 
       # --- בדיקת WARP ----------------------------------------------------------
@@ -214,6 +258,7 @@ jobs:
           MATRIX_MODE: ${{ matrix.mode }}
           MATRIX_QUALITY: ${{ matrix.quality }}
           MATRIX_COVER: ${{ matrix.cover }}
+          TRACK_ITEM: ${{ matrix.name }}
         run: |
           chmod +x scripts/download.sh scripts/warp-rotate.sh
           url="$MATRIX_URL"
@@ -221,16 +266,28 @@ jobs:
           quality="$MATRIX_QUALITY"
           cover="${MATRIX_COVER:-full}"
 
+          # ניקוי מלא לפני כל ניסיון: לוגים, דגלי הצלחה וקבצי מדיה שאריים
+          # (קבצים ריקים שנשארו מניסיון קודם עלולים להיחשב כפלט בדיקת
+          #  verify_output ולהגיע למשתמש — ראו מגבלה מתועדת ב-STATUS). כל ניסיון מתחיל נקי.
+          clean_attempt() {
+            rm -f downloads/download.log downloads/ytdlp-verbose.log \
+                  downloads/quality.txt downloads/.download-ok \
+                  downloads/*.mp3 downloads/*.m4a downloads/*.mp4 \
+                  downloads/*.mkv downloads/*.webm
+          }
+          clean_attempt
           for attempt in 1 2 3; do
-            # ניקוי הלוג לפני כל נסיון — ה-grep למטה בודק רק כשלון נוכחי
-            rm -f downloads/download.log
             if bash scripts/download.sh "$url" "$mode" "$quality" "$cover"; then
               exit 0
             fi
+            # סיבוב זהות על כל סוג כשל שעשוי להיות תלוי-IP/עיתוי, לא רק bot/403:
+            # גם שגיאות רשת זמניות, timeout ו-"Requested format not available"
+            # (תועדו כתלות-IP בריצה #5). כתובת יציאה חדשה = ניסיון נקי נוסף.
             if [ "$attempt" -lt 3 ] \
-               && grep -qE "Sign in to confirm|HTTP Error 403" downloads/download.log 2>/dev/null; then
-              echo "::warning::ניסיון $attempt: חסימה (bot/403) — מסובב כתובת WARP"
+               && grep -qEi "sign in to confirm|HTTP Error 403|Requested format|Unable to download|Connection|timed out|Unable to extract|error" downloads/download.log 2>/dev/null; then
+              echo "::warning::ניסיון $attempt: כשל תלוי-IP/רשת — מסובב כתובת WARP"
               bash scripts/warp-rotate.sh warp || exit 1
+              clean_attempt
             else
               break
             fi
@@ -267,6 +324,15 @@ jobs:
             fi
           fi
 
+      # --- העלמה לענן (rclone) — אחרי ה-success; שורות המעקב שנרשמות כאן נכנסות
+      # --- ל-Artifact (השלב הבא). בלי סוד RCLONE_CONF: דילוג שקט שנרשם במעקב.
+      - name: העלמה לענן (rclone)
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          UPLOAD_MODE: ${{ inputs.upload_mode || 'chain' }}
+          TRACK_ITEM: ${{ matrix.name }}
+        run: bash scripts/upload.sh
+
       - name: העלאת הקבצים כ-Artifact
         uses: actions/upload-artifact@v5
         if: always()
@@ -277,3 +343,26 @@ jobs:
           if-no-files-found: warn
           # קובצי מדיה כבר דחוסים — רמת 0 חוסכת דחיסה חוזרת ומאיצה את ההעלאה
           compression-level: 0
+
+  # --- דיווח: איסוף פרגמנטי המעקב של כל ה-jobs והיסטוריה מצטברת --------------
+  # רץ תמיד כשjob ההורדה רץ (כולל כשלון — יש מה לתעד); דוחף commit אחד
+  # ל-repo: reports/history.csv = קובץ המידע למשתמש (תמיד זמין, ללא תוקף).
+  report:
+    needs: download
+    if: always() && needs.download.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: הורדת פרגמנטי המעקב מריצה זו
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: download-*
+          path: .tracking-fragments
+
+      - name: מיזוג למעקב המצטבר ודחיפה ל-repo
+        run: bash scripts/merge-tracking.sh

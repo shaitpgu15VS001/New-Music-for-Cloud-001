@@ -17,7 +17,7 @@ COBALT_HOSTS=(
 COVER_NOTE=""
 
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG_FILE"; }
-fail() { log "✖ $*"; exit 1; }
+fail() { log "✖ $*"; track download fail - "" "$*"; exit 1; }
 
 # -----------------------------------------------------------------------------
 # שכבת נפילה: cobalt API
@@ -86,6 +86,7 @@ verify_output() {
   # דגל הצלחה — מקור האמת היחיד של ה-workflow (לא "קיים קובץ")
   : > "$OUTPUT_DIR/.download-ok"
   log "✔ הצליח! קובץ: $f ($(du -h "$f" | cut -f1))"
+  track download ok - "$(wc -c < "$f" | tr -d ' ')" "$(basename "$f")"  # מעקב: הורדה מוצלחת
   # חיתוך קאבר לריבוע והעשרת תגיות מאיטונס — אודיו בלבד, לא קטלני (רק הדיווח מושפע)
   if [ "$MODE" = "audio" ]; then
     if [ "${COVER_SHAPE:-full}" = "square" ]; then
